@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Books at Scale Flipbook</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        /* Stop horizontal trackpad swipes from triggering browser back/forward */
+        overscroll-behavior-x: none;
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        background: #000000;
+        color: #f3ead8;
+        font-family: Georgia, "Times New Roman", serif;
+        overflow: hidden;
+      }
+      #stage {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        perspective: 2500px;
+        /* Horizontal swipes turn pages; vertical panning and pinch-zoom stay with the browser */
+        touch-action: pan-y pinch-zoom;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      .book {
+        position: relative;
+        width: calc(var(--page-w) * 2);
+        height: var(--page-h);
+        transform-style: preserve-3d;
+        transition: transform 0.7s ease;
+      }
+      /* Center the closed book when only the cover or back is showing */
+      .book.at-start {
+        transform: translateX(calc(var(--page-w) * -0.5));
+      }
+      .book.at-end {
+        transform: translateX(calc(var(--page-w) * 0.5));
+      }
+
+      .leaf {
+        position: absolute;
+        top: 0;
+        left: 50%;
+        width: 50%;
+        height: 100%;
+        transform-origin: left center;
+        transform-style: preserve-3d;
+        transition: transform 0.7s cubic-bezier(0.4, 0.1, 0.3, 1);
+        cursor: pointer;
+      }
+      .leaf.flipped {
+        transform: rotateY(-180deg);
+      }
+
+      .face {
+        position: absolute;
+        inset: 0;
+        backface-visibility: hidden;
+        -webkit-backface-visibility: hidden;
+        background: #000;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .face.back {
+        transform: rotateY(180deg);
+      }
+      .face.front {
+        justify-content: flex-start;
+      }
+      .face.front img {
+        object-position: left center;
+      }
+      .face.back {
+        justify-content: flex-end;
+      }
+      .face.back img {
+        object-position: right center;
+      }
+      /* Every page fills the full height; narrower pages leave space on the outer edge,
+         so the two pages of a spread always match in height and meet at the spine. */
+      .face img {
+        height: 100%;
+        width: auto;
+        max-width: 100%;
+        object-fit: contain;
+        user-select: none;
+        -webkit-user-drag: none;
+      }
+      /* Spine shading */
+      .face.front {
+        box-shadow: inset 18px 0 25px -15px rgba(0, 0, 0, 0.45);
+        border-radius: 0 3px 3px 0;
+      }
+      .face.back {
+        box-shadow: inset -18px 0 25px -15px rgba(0, 0, 0, 0.45);
+        border-radius: 3px 0 0 3px;
+      }
+      .face.blank {
+        background: #e9e1cf;
+      }
+      .face .spinner {
+        position: absolute;
+        color: #9a8d77;
+        font-size: 0.85rem;
+        text-align: center;
+        padding: 0 1em;
+      }
+      /* Hide the broken-image icon while a failed page is waiting to retry */
+      .face img[data-failed] {
+        visibility: hidden;
+      }
+
+      .controls {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        padding: 12px 20px 18px;
+      }
+      button {
+        background: #f3ead8;
+        color: #2b2119;
+        border: none;
+        border-radius: 4px;
+        padding: 8px 16px;
+        font: inherit;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.35;
+        cursor: default;
+      }
+      input[type="range"] {
+        width: min(40vw, 360px);
+        accent-color: #d8b77c;
+      }
+      #indicator {
+        min-width: 13em;
+        text-align: center;
+        font-size: 0.95rem;
+        white-space: pre;
+      }
+
+      #message {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        text-align: center;
+        max-width: 80vw;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="stage">
+      <div id="message">Loading…</div>
+      <div class="book" id="book"></div>
+    </div>
+    <div class="controls">
+      <button id="prev" disabled>&larr; Prev</button>
+      <input type="range" id="slider" min="0" max="0" value="0" />
+      <span id="indicator"></span>
+      <button id="next" disabled>Next &rarr;</button>
+    </div>
+
+    <script>
+      // Use ?manifest=<url> to load a different manifest.
+      const DEFAULT_MANIFEST = "https://collections.library.yale.edu/manifests/16037197"
+      const MANIFEST_URL = new URLSearchParams(location.search).get("manifest") || DEFAULT_MANIFEST
+
+      const IMAGE_SIZE = 1200 // max px requested from the IIIF Image API
+      const PRELOAD = 3 // leaves to preload on either side of the current spread
+      const RETRY_DELAYS = [3000, 10000, 30000, 60000] // ms to wait between retries of a failed image
+      const GUTTER_CROP = 5 // % of width trimmed from the spine side (removes the sliver of the facing page)
+
+      const book = document.getElementById("book")
+      const msg = document.getElementById("message")
+      const prevBtn = document.getElementById("prev")
+      const nextBtn = document.getElementById("next")
+      const slider = document.getElementById("slider")
+      const indicator = document.getElementById("indicator")
+
+      let pages = []
+      let leaves = []
+      let flipped = 0 // number of leaves turned to the left
+      let settleTimer = null
+      const inTransit = new Set() // leaves to keep visible until the current flip(s) finish
+
+      // ---- IIIF parsing (Presentation API v2 and v3) ----
+      const first = x => (Array.isArray(x) ? x[0] : x)
+
+      function text(l) {
+        if (!l) return ""
+        if (typeof l === "string") return l
+        if (Array.isArray(l)) return text(l[0])
+        if (l["@value"]) return l["@value"]
+        const v = l.en || l.none || Object.values(l)[0]
+        return Array.isArray(v) ? v[0] : v
+      }
+
+      function serviceId(svc) {
+        svc = first(svc)
+        return svc ? svc.id || svc["@id"] : null
+      }
+
+      function parseManifest(m) {
+        const out = []
+        if (Array.isArray(m.items)) {
+          // v3: Manifest > Canvas > AnnotationPage > Annotation > body
+          for (const canvas of m.items) {
+            const body = first(canvas.items?.[0]?.items?.[0]?.body)
+            if (!body) continue
+            out.push({
+              label: text(canvas.label),
+              width: canvas.width || body.width,
+              height: canvas.height || body.height,
+              service: serviceId(body.service),
+              full: body.id
+            })
+          }
+        } else if (m.sequences) {
+          // v2: Manifest > Sequence > Canvas > images[] > resource
+          for (const canvas of m.sequences[0].canvases || []) {
+            const res = canvas.images?.[0]?.resource
+            if (!res) continue
+            out.push({
+              label: text(canvas.label),
+              width: canvas.width || res.width,
+              height: canvas.height || res.height,
+              service: serviceId(res.service),
+              full: res["@id"]
+            })
+          }
+        }
+        return out
+      }
+
+      // Photos of the closed book's edges aren't pages, so leave them out of the flipbook
+      const NON_PAGE = /^\[?\s*(head|tail|fore-?edge|spine)\s*\]?$/i
+      const isPage = page => !NON_PAGE.test(page.label.trim())
+
+      function imageUrl(page, side, crop = true) {
+        if (!page.service) return page.full
+        const base = page.service.replace(/\/$/, "")
+        const { width: w, height: h } = page
+        let region = "full"
+        if (crop && GUTTER_CROP && w && h) {
+          // Pixel regions, not pct: — some servers (e.g. Yale's Cantaloupe) round pct: regions
+          // past the image edge on some images and return a 500.
+          // front = right-hand page: trim left (gutter) edge; back = left-hand page: trim right edge
+          const trim = Math.round((w * GUTTER_CROP) / 100)
+          region = side === "front" ? `${trim},0,${w - trim},${h}` : `0,0,${w - trim},${h}`
+        }
+        return `${base}/${region}/!${IMAGE_SIZE},${IMAGE_SIZE}/0/default.jpg`
+      }
+
+      // ---- Book construction ----
+      function makeFace(side, pageIndex) {
+        const face = document.createElement("div")
+        face.className = `face ${side}`
+        const page = pages[pageIndex]
+        if (!page) {
+          face.classList.add("blank")
+          return face
+        }
+        const spin = document.createElement("span")
+        spin.className = "spinner"
+        spin.textContent = page.label || `Page ${pageIndex + 1}`
+        const label = page.label || `Page ${pageIndex + 1}`
+        const img = document.createElement("img")
+        img.alt = label
+        img.dataset.pending = ""
+
+        // Try the cropped image, then the uncropped one. If both fail (e.g. the server is briefly
+        // down), wait and try again, as long as the page is near the current spread. Pages
+        // further away are retried by lazyLoad() when the reader comes back to them.
+        const urls = [...new Set([imageUrl(page, side), imageUrl(page, side, false)])]
+        const leafIndex = Math.floor(pageIndex / 2)
+        let tries = 0
+        let retryTimer = null
+        img.load = () => {
+          clearTimeout(retryTimer)
+          delete img.dataset.pending
+          delete img.dataset.failed
+          const url = urls[tries % urls.length]
+          const round = Math.floor(tries / urls.length)
+          // Add a query string on retries so the browser doesn't reuse the failed response
+          img.src = round ? `${url}${url.includes("?") ? "&" : "?"}retry=${round}` : url
+        }
+        img.onload = () => spin.remove()
+        img.onerror = () => {
+          tries++
+          if (tries % urls.length) return img.load() // try the next URL straight away
+          const round = tries / urls.length
+          img.dataset.failed = ""
+          spin.textContent = `${label} — couldn't load, retrying…`
+          retryTimer = setTimeout(
+            () => {
+              if (Math.abs(leafIndex - flipped) <= PRELOAD) img.load()
+            },
+            RETRY_DELAYS[Math.min(round, RETRY_DELAYS.length) - 1]
+          )
+        }
+        face.append(spin, img)
+        return face
+      }
+
+      function buildBook() {
+        const leafCount = Math.ceil(pages.length / 2)
+        for (let i = 0; i < leafCount; i++) {
+          const leaf = document.createElement("div")
+          leaf.className = "leaf"
+          leaf.append(makeFace("front", i * 2), makeFace("back", i * 2 + 1))
+          leaf.addEventListener("click", () => go(leaf.classList.contains("flipped") ? i : i + 1))
+          book.appendChild(leaf)
+          leaves.push(leaf)
+        }
+        slider.max = leafCount
+      }
+
+      function sizeBook() {
+        // Size the page box to the wider of the typical right-hand and left-hand page shapes,
+        // so both fit at full height. Medians keep fold-outs or odd shots from skewing it.
+        const crop = (100 - GUTTER_CROP) / 100
+        const ratio = p => (p.width && p.height ? (p.width / p.height) * (p.service ? crop : 1) : 0)
+        const median = a => {
+          a = a.filter(Boolean).sort((x, y) => x - y)
+          return a.length ? a[Math.floor(a.length / 2)] : 0
+        }
+        const aspect = Math.max(median(pages.filter((_, i) => i % 2 === 0).map(ratio)), median(pages.filter((_, i) => i % 2 === 1).map(ratio))) || 0.7
+        const availW = window.innerWidth * 0.92
+        const availH = window.innerHeight - 110 // leave room for the controls
+        let h = availH
+        let w = h * aspect
+        if (w * 2 > availW) {
+          w = availW / 2
+          h = w / aspect
+        }
+        book.style.setProperty("--page-w", `${w}px`)
+        book.style.setProperty("--page-h", `${h}px`)
+      }
+
+      function lazyLoad() {
+        const lo = Math.max(0, flipped - PRELOAD)
+        const hi = Math.min(leaves.length - 1, flipped + PRELOAD)
+        for (let i = lo; i <= hi; i++) {
+          leaves[i].querySelectorAll("img[data-pending], img[data-failed]").forEach(img => img.load())
+        }
+      }
+
+      // ---- Navigation ----
+      function render() {
+        const n = leaves.length
+        leaves.forEach((leaf, i) => {
+          const isFlipped = i < flipped
+          leaf.classList.toggle("flipped", isFlipped)
+          // Only the top leaf on each side is shown. Leaves stacked underneath would otherwise
+          // bleed through as a thin light line along the edges of the visible pages.
+          leaf.style.visibility = i === flipped - 1 || i === flipped || inTransit.has(i) ? "visible" : "hidden"
+          // Flipped leaves stack left (later ones on top); unflipped stack right (earlier on top)
+          leaf.style.zIndex = isFlipped ? i + 1 : n - i
+        })
+        book.classList.toggle("at-start", flipped === 0)
+        book.classList.toggle("at-end", flipped === n)
+
+        prevBtn.disabled = flipped === 0
+        nextBtn.disabled = flipped === n
+        slider.value = flipped
+
+        const left = flipped * 2 - 1
+        const right = flipped * 2
+        indicator.textContent = [left, right]
+          .filter(p => p >= 0 && p < pages.length)
+          .map(p => pages[p].label || `Page ${p + 1}`)
+          .join("  |  ")
+        lazyLoad()
+      }
+
+      function go(target) {
+        target = Math.max(0, Math.min(leaves.length, target))
+        if (target === flipped) return
+        // Keep the turning leaf on top during the animation, and keep the pages it
+        // uncovers or covers visible until it lands
+        const movingIndex = target > flipped ? flipped : flipped - 1
+        for (const i of [flipped - 1, flipped, movingIndex]) inTransit.add(i)
+        flipped = target
+        render()
+        const moving = leaves[movingIndex]
+        if (moving) {
+          moving.style.zIndex = leaves.length + 1
+          clearTimeout(settleTimer)
+          settleTimer = setTimeout(() => {
+            inTransit.clear()
+            render()
+          }, 700)
+        }
+      }
+
+      prevBtn.onclick = () => go(flipped - 1)
+      nextBtn.onclick = () => go(flipped + 1)
+      slider.oninput = () => go(+slider.value)
+      document.addEventListener("keydown", e => {
+        if (e.key === "ArrowRight") go(flipped + 1)
+        if (e.key === "ArrowLeft") go(flipped - 1)
+      })
+      window.addEventListener("resize", sizeBook)
+
+      // ---- Swipe (touch, mouse drag, pen) ----
+      const stage = document.getElementById("stage")
+      const SWIPE_MIN = 40 // px of horizontal travel needed to count as a swipe
+      let swipeStart = null
+      let justSwiped = false
+
+      stage.addEventListener("pointerdown", e => {
+        if (!e.isPrimary || e.button !== 0) return
+        swipeStart = { x: e.clientX, y: e.clientY, t: Date.now() }
+        justSwiped = false
+      })
+      stage.addEventListener("pointerup", e => {
+        if (!swipeStart || !e.isPrimary) return
+        const dx = e.clientX - swipeStart.x
+        const dy = e.clientY - swipeStart.y
+        const quick = Date.now() - swipeStart.t < 1000
+        swipeStart = null
+        if (quick && Math.abs(dx) > SWIPE_MIN && Math.abs(dx) > Math.abs(dy) * 1.5) {
+          justSwiped = true
+          go(flipped + (dx < 0 ? 1 : -1)) // swipe left = next page, swipe right = previous
+        }
+      })
+      stage.addEventListener("pointercancel", () => (swipeStart = null))
+      // A swipe that ends on a page shouldn't also count as a click on that page
+      stage.addEventListener(
+        "click",
+        e => {
+          if (justSwiped) {
+            e.stopPropagation()
+            justSwiped = false
+          }
+        },
+        true
+      )
+      // Stop the browser from dragging the page image instead of swiping
+      stage.addEventListener("dragstart", e => e.preventDefault())
+
+      // ---- Two-finger trackpad swipe ----
+      let wheelX = 0
+      let wheelLocked = false
+      let wheelIdle = null
+      stage.addEventListener(
+        "wheel",
+        e => {
+          if (Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return
+          e.preventDefault()
+          // One page per gesture: wait for the gesture (and its momentum) to stop before allowing another
+          clearTimeout(wheelIdle)
+          wheelIdle = setTimeout(() => {
+            wheelX = 0
+            wheelLocked = false
+          }, 200)
+          if (wheelLocked) return
+          wheelX += e.deltaX
+          if (Math.abs(wheelX) > 60) {
+            wheelLocked = true
+            go(flipped + (wheelX > 0 ? 1 : -1))
+          }
+        },
+        { passive: false }
+      )
+
+      // ---- Load ----
+      fetch(MANIFEST_URL)
+        .then(r => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`)
+          return r.json()
+        })
+        .then(manifest => {
+          pages = parseManifest(manifest).filter(isPage)
+          if (!pages.length) throw new Error("No images found in manifest.")
+          // No heading on the page; the manifest's title is used only for the browser tab
+          document.title = text(manifest.label) || "IIIF Flipbook"
+          msg.remove()
+          sizeBook()
+          buildBook()
+          render()
+        })
+        .catch(err => {
+          msg.textContent = `Could not load manifest: ${err.message} — ${MANIFEST_URL}`
+        })
+    </script>
+  </body>
+</html>
